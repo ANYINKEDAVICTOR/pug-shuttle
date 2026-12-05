@@ -10,3 +10,18 @@
 - Hid development demo labels behind the demo feature flag.
 - Added utility tests for ETA selection, name formatting, bearing, heading smoothing,
   and last-shuttle timing.
+
+## Phase 2
+
+- Added top-down bus markers, stale-position state, route progress, map follow,
+  heading-up controls, fading web trails, and multi-bus rendering.
+
+## Phases 3-6
+
+- Added last-shuttle, favorite stop, trip planner, dismissible alerts, and SOS
+  location scaffolds; offline transit caching, SMS parsing, locale keys, and role
+  guards are implemented with unit tests.
+- Existing dark mode, ride ratings, crowding reports, push alerts, driver/admin
+  controls, QR history, role protections, and CSV export remain integrated.
+- Payment, SMS transport, alerts and demo services are feature/config
+  controlled for later backend connections.

@@ -12,3 +12,7 @@
 - Multi-bus and feature scaffolds use existing REST/WebSocket data where
   available. External provider integrations remain disabled without a backend
   contract.
+- SMS keyword parsing and Twi locale strings are implemented; Twi copy requires
+  native-speaker review and SMS delivery requires Transport Office backend.
+- Payment UI/providers remain mock-only while `EXPO_PUBLIC_PAYMENTS` is false.
+- Offline cache stores only stops, routes, graph and the latest bus snapshot.

@@ -38,6 +38,13 @@ The server provides stop ETAs and 15-minute prototype schedule predictions.
 Timetable values are approximate and must not be used for dispatch without an
 official Ghana timetable. Map geometry is estimate-only until field survey.
 
+## Upgrade additions
+
+The app now centralizes feature flags and ETA/heading utilities, caches the
+latest transit snapshot for offline reuse, and exposes favorites, alerts,
+trip planning, SMS parsing, role guards, and locale/payment scaffolds. Native
+and web maps share bus/stops data but keep platform-specific rendering.
+
 ## Role surfaces
 
 - Student/Staff: tracking, pickups, trip history, support and profile.
