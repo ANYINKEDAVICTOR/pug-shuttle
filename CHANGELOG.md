@@ -25,3 +25,16 @@
   controls, QR history, role protections, and CSV export remain integrated.
 - Payment, SMS transport, alerts and demo services are feature/config
   controlled for later backend connections.
+
+## Phases 3-6 completion
+
+- Added explicit Home and Class favorite shortcuts, a feature-flagged mock
+  payment flow, and enforced the service-alert mock flag.
+- Added AA contrast and accessibility control improvements, centralized stale
+  signal detection, and expanded the mobile suite to 49 tests: 40
+  behavior-focused tests and nine source-level route smoke checks.
+- Added boundary coverage for Ghana service hours, ETA selection, heading wrap,
+  stale telemetry, SMS parsing, role authorization, and crowd-report limits.
+- Live trip planning, service-alert delivery, payment processing, SMS gateway
+  delivery, camera QR scanning, full Twi localization, and runtime-rendered
+  screen smoke tests remain documented stubs; see [mobile/AUDIT.md](./mobile/AUDIT.md).
