@@ -168,13 +168,14 @@ export interface ShuttleRating {
   tripId: string;
   stars: number;
   tags: ("On Time" | "Safe Driving" | "Clean" | "Crowded")[];
+  comment?: string;
   createdAt: string;
 }
 
 export interface SupportTicket {
   id: string;
   userId: string;
-  category: "lost_item" | "service_issue";
+  category: "lost_item" | "bus_late" | "overcrowded" | "driver_issue" | "other";
   description: string;
   createdAt: string;
   status: "open" | "resolved";
@@ -340,6 +341,12 @@ export interface BusTelemetry {
   heading: number | null;
   simulationEnabled: boolean;
   crowdingLevel: LoadStatus | null;
+  crowdingSummary: {
+    counts: Record<LoadStatus, number>;
+    totalReports: number;
+    latestLevel: LoadStatus | null;
+    latestAt: string | null;
+  };
   ratingAverage: number | null;
   ratingCount: number;
 }

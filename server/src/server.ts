@@ -180,10 +180,31 @@ function getWaitingCount(state: TransitStore, stopId: string): number {
 }
 
 function getCrowdingLevel(state: TransitStore, shuttleId: string): CrowdingReport["level"] | null {
+  return getCrowdingSummary(state, shuttleId).latestLevel;
+}
+
+function getCrowdingSummary(state: TransitStore, shuttleId: string): {
+  counts: Record<CrowdingReport["level"], number>;
+  totalReports: number;
+  latestLevel: CrowdingReport["level"] | null;
+  latestAt: string | null;
+} {
   const recent = state.crowdingReports
     .filter((report) => report.shuttleId === shuttleId && Date.now() - new Date(report.createdAt).getTime() <= 30 * 60_000)
-    .sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0];
-  return recent?.level ?? null;
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+  const counts: Record<CrowdingReport["level"], number> = { Light: 0, Moderate: 0, Full: 0 };
+  for (const report of recent) counts[report.level] += 1;
+  return {
+    counts,
+    totalReports: recent.length,
+    latestLevel: recent[0]?.level ?? null,
+    latestAt: recent[0]?.createdAt ?? null,
+  };
+}
+
+function isSupportCategory(value: unknown): value is SupportTicket["category"] {
+  return value === "lost_item" || value === "bus_late" || value === "overcrowded"
+    || value === "driver_issue" || value === "other";
 }
 
 function getRatingSummary(state: TransitStore, shuttleId: string): { average: number | null; count: number } {
@@ -535,6 +556,7 @@ function createTelemetry(state: TransitStore, elapsedSeconds: number): Telemetry
       heading: driverHasFix ? shift!.heading : hardwareLocation?.heading ?? null,
       simulationEnabled: bus.simulationEnabled,
       crowdingLevel: getCrowdingLevel(state, bus.id),
+      crowdingSummary: getCrowdingSummary(state, bus.id),
       ratingAverage: ratingSummary.average,
       ratingCount: ratingSummary.count,
     };
@@ -1726,9 +1748,12 @@ function createApp(context: Context): express.Express {
     const stars = Number(body.stars);
     const allowedTags = ["On Time", "Safe Driving", "Clean", "Crowded"] as const;
     const tags = Array.isArray(body.tags) ? body.tags : [];
+    const comment = typeof body.comment === "string" ? body.comment.trim() : "";
     if (!auth || (auth.role !== "student" && auth.role !== "staff")
       || !Number.isInteger(stars) || stars < 1 || stars > 5
-      || tags.some((tag) => typeof tag !== "string" || !allowedTags.includes(tag as typeof allowedTags[number]))) {
+      || tags.some((tag) => typeof tag !== "string" || !allowedTags.includes(tag as typeof allowedTags[number]))
+      || (body.comment !== undefined && typeof body.comment !== "string")
+      || comment.length > 300) {
       fail(response, 400, "VALIDATION_ERROR", "A completed trip, a 1–5 star rating, and valid feedback tags are required.");
       return;
     }
@@ -1749,6 +1774,7 @@ function createApp(context: Context): express.Express {
       tripId: trip.id,
       stars,
       tags: tags as ShuttleRating["tags"],
+      ...(comment ? { comment } : {}),
       createdAt: new Date().toISOString(),
     };
     await persist(next, () => { context.store.state.ratings.unshift(rating); }, () =>
@@ -1768,6 +1794,12 @@ function createApp(context: Context): express.Express {
       fail(response, 400, "VALIDATION_ERROR", "Choose a shuttle and a Light, Moderate, or Full crowding level.");
       return;
     }
+    const lastReport = context.store.state.crowdingReports.find((report) =>
+      report.userId === auth.sub && report.shuttleId === shuttle.id);
+    if (lastReport && Date.now() - new Date(lastReport.createdAt).getTime() < 120_000) {
+      fail(response, 429, "CROWDING_RATE_LIMIT", "You can report crowding for this shuttle once every 2 minutes.");
+      return;
+    }
     const report: CrowdingReport = {
       id: `crowding-${randomUUID()}`,
       userId: auth.sub,
@@ -1785,7 +1817,7 @@ function createApp(context: Context): express.Express {
     const category = body.category;
     const description = nonEmpty(body.description) ? body.description.trim() : "";
     if (!auth || (auth.role !== "student" && auth.role !== "staff")
-      || (category !== "lost_item" && category !== "service_issue")
+      || !isSupportCategory(category)
       || !description || description.length > 500) {
       fail(response, 400, "VALIDATION_ERROR", "Students and Staff must provide a lost-item or service-issue description up to 500 characters.");
       return;

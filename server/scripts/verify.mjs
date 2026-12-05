@@ -174,9 +174,11 @@ try {
     ["live", "scheduled"].includes(arrival.source) && Number.isFinite(arrival.minutesAway)));
 
   const supportTicket = await request(service.baseUrl, "/api/support/tickets", json("POST", {
-    category: "lost_item", description: "Test ticket for a misplaced notebook.",
+    category: "driver_issue", description: "Bus: PUG 01 · Reported: 2026-12-05T20:00:00.000Z\nTest report details.",
   }), student.token);
   assert.equal(supportTicket.response.status, 201);
+  assert.equal(supportTicket.payload.data.category, "driver_issue");
+  assert.match(supportTicket.payload.data.description, /Bus: PUG 01.*Reported:/);
   assert.equal((await request(service.baseUrl, "/api/admin/support/tickets", {}, admin.token)).payload.data
     .some((ticket) => ticket.id === supportTicket.payload.data.id), true);
   assert.equal((await request(service.baseUrl, "/api/admin/support/tickets", {}, student.token)).response.status, 403);
@@ -188,6 +190,17 @@ try {
   }), student.token);
   assert.equal(crowdingReport.response.status, 201);
   assert.equal(crowdingReport.payload.data.report.level, "Moderate");
+  assert.equal(crowdingReport.payload.data.telemetry.buses.find((bus) => bus.busId === "PUG 01")
+    .crowdingSummary.counts.Moderate, 1);
+  assert.equal((await request(service.baseUrl, "/api/shuttles/PUG%2001/crowding", json("POST", {
+    level: "Full",
+  }), student.token)).response.status, 429);
+  assert.equal((await request(service.baseUrl, "/api/shuttles/PUG%2002/crowding", json("POST", {
+    level: "Light",
+  }), student.token)).response.status, 201);
+  assert.equal((await request(service.baseUrl, "/api/shuttles/PUG%2001/crowding", json("POST", {
+    level: "Light",
+  }), staff.token)).response.status, 201);
 
   const invalidPushRegistration = await request(service.baseUrl, "/api/push/register", json("POST", {
     expoPushToken: "not-an-expo-token",
