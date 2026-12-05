@@ -265,6 +265,7 @@ function seedStore(initialPin: string, telemetryApiKey: string): TransitStore {
     seatsOccupied: bus.seatsOccupied,
     direction: "hostel_to_campus",
     tripState: "idle",
+    serviceStatus: "available",
     heading: null,
     accuracyMeters: null,
     lastFixAt: null,
@@ -477,7 +478,8 @@ export class SqliteTransitStore {
     this.state.buses = readPayloads<Bus>("shuttles");
     this.state.stops = readPayloads<Stop>("stops");
     this.state.routes = readPayloads<TransitRoute>("routes");
-    this.state.shifts = readPayloads<DriverShift>("driver_shifts");
+    this.state.shifts = readPayloads<DriverShift>("driver_shifts")
+      .map((shift) => ({ ...shift, serviceStatus: shift.serviceStatus ?? "available" }));
     this.state.pickups = readPayloads<TransitStore["pickups"][number]>("pickup_requests");
     this.state.trips = readPayloads<Trip>("trips");
     this.state.crowdingReports = readPayloads<CrowdingReport>("crowding_reports");

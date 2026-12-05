@@ -206,6 +206,7 @@ export interface PickupRequest {
   routeId: string;
   shuttleId: string;
   requestedAt: string;
+  boardedAt?: string;
   status: "waiting" | "arrived" | "boarded" | "cancelled" | "picked_up";
 }
 
@@ -222,11 +223,22 @@ export interface DriverShift {
   seatsOccupied: number;
   direction: Direction;
   tripState: TripState;
+  serviceStatus: "available" | "full" | "break" | "delayed";
   heading: number | null;
   accuracyMeters: number | null;
   lastFixAt: string | null;
   routeCompletedAt: string | null;
   telemetryMode: TelemetryMode;
+}
+
+export interface AdminAnalytics {
+  demandByStopHour: { stopId: string; stopName: string; hour: number; count: number }[];
+  averageWaitMinutes: number | null;
+  averageRating: number | null;
+  ratingCount: number;
+  reportsByCategory: { category: SupportTicket["category"]; count: number }[];
+  totalReports: number;
+  generatedAt: string;
 }
 
 export interface GuestIdentity extends PublicUser {

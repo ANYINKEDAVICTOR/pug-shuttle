@@ -438,6 +438,27 @@ try {
   }), driver.token);
   assert.equal(started.response.status, 200);
   assert.equal(started.payload.data.shift.active, true);
+  assert.equal(started.payload.data.shift.serviceStatus, "available");
+  assert.equal((await request(service.baseUrl, `/api/driver/shift?driverId=${driver.user.id}`, {}, student.token)).response.status, 403);
+  const delayedShift = await request(service.baseUrl, "/api/driver/shift", json("POST", {
+    driverId: driver.user.id, action: "update", serviceStatus: "delayed",
+  }), driver.token);
+  assert.equal(delayedShift.payload.data.shift.serviceStatus, "delayed");
+  const fullShift = await request(service.baseUrl, "/api/driver/shift", json("POST", {
+    driverId: driver.user.id, action: "update", serviceStatus: "full",
+  }), driver.token);
+  assert.equal(fullShift.payload.data.shift.serviceStatus, "full");
+  assert.equal(fullShift.payload.data.shift.seatsOccupied, started.payload.data.shift.seatsOccupied);
+  await request(service.baseUrl, "/api/driver/shift", json("POST", {
+    driverId: driver.user.id, action: "update", serviceStatus: "available",
+  }), driver.token);
+  const breakShift = await request(service.baseUrl, "/api/driver/shift", json("POST", {
+    driverId: driver.user.id, action: "update", serviceStatus: "break",
+  }), driver.token);
+  assert.equal(breakShift.payload.data.shift.tripState, "stopped");
+  assert.equal((await request(service.baseUrl, "/api/driver/shift", json("POST", {
+    driverId: driver.user.id, action: "update", serviceStatus: "available", tripState: "moving",
+  }), driver.token)).payload.data.shift.serviceStatus, "available");
 
   const socket = new WebSocket(`ws://127.0.0.1:${service.port}/ws?token=${encodeURIComponent(student.token)}`);
   sockets.push(socket);
@@ -600,6 +621,13 @@ try {
   assert.equal(tripRating.payload.data.average, 5);
   assert.equal((await request(service.baseUrl, "/api/ratings", {}, student.token)).payload.data.ratings
     .some((rating) => rating.tripId === completedRiderTrip.id), true);
+  const analytics = await request(service.baseUrl, "/api/admin/analytics", {}, admin.token);
+  assert.equal(analytics.response.status, 200);
+  assert.ok(analytics.payload.data.demandByStopHour.some((item) => item.stopId === staffPickup.payload.data.stopId));
+  assert.ok(analytics.payload.data.averageWaitMinutes >= 0);
+  assert.equal(analytics.payload.data.averageRating, 5);
+  assert.equal(analytics.payload.data.ratingCount, 1);
+  assert.equal((await request(service.baseUrl, "/api/admin/analytics", {}, student.token)).response.status, 403);
   const afterEnd = (await request(service.baseUrl, "/api/shuttles", {}, student.token)).payload.data
     .buses.find((bus) => bus.busId === "PUG 01");
   assert.equal(afterEnd.seatsOccupied, occupancyBeforeBoarding);

@@ -18,6 +18,7 @@ import { SqliteTransitStore } from "./store";
 import { estimatedEtaMinutes, haversineMeters, remainingRouteDistanceKm } from "./geo";
 import type {
   ApiResponse,
+  AdminAnalytics,
   Bus,
   BusTelemetry,
   Coordinate,
@@ -383,6 +384,7 @@ function boardRider(state: TransitStore, pickup: PickupRequest, direction: Direc
     startedAt: now.toISOString(),
     studentIds: [pickup.userId],
   };
+  pickup.boardedAt = now.toISOString();
   pickup.status = "boarded";
   bus.seatsOccupied += 1;
   const shift = getShift(state, bus.driverId);
@@ -1842,6 +1844,56 @@ function createApp(context: Context): express.Express {
     ok(response, tickets);
   });
 
+  app.get("/api/admin/analytics", (_request, response) => {
+    const demand = new Map<string, AdminAnalytics["demandByStopHour"][number]>();
+    for (const pickup of context.store.state.pickups) {
+      const requestedAt = new Date(pickup.requestedAt);
+      if (!Number.isFinite(requestedAt.getTime())) continue;
+      const hour = Number(new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Africa/Accra",
+        hour: "2-digit",
+        hourCycle: "h23",
+      }).format(requestedAt));
+      const stop = context.store.state.stops.find((item) => item.id === pickup.stopId);
+      const stopName = stop?.name ?? "Removed stop";
+      const key = `${pickup.stopId}:${hour}`;
+      const current = demand.get(key);
+      demand.set(key, current
+        ? { ...current, count: current.count + 1 }
+        : { stopId: pickup.stopId, stopName, hour, count: 1 });
+    }
+    const waits = context.store.state.pickups.flatMap((pickup) => {
+      if (!pickup.boardedAt) return [];
+      const requested = Date.parse(pickup.requestedAt);
+      const boarded = Date.parse(pickup.boardedAt);
+      return Number.isFinite(requested) && Number.isFinite(boarded) && boarded >= requested
+        ? [(boarded - requested) / 60_000]
+        : [];
+    });
+    const ratings = context.store.state.ratings;
+    const reportCategories: SupportTicket["category"][] = [
+      "bus_late", "overcrowded", "driver_issue", "lost_item", "other",
+    ];
+    const analytics: AdminAnalytics = {
+      demandByStopHour: [...demand.values()].sort((left, right) =>
+        right.count - left.count || left.stopName.localeCompare(right.stopName) || left.hour - right.hour),
+      averageWaitMinutes: waits.length
+        ? Math.round(waits.reduce((total, wait) => total + wait, 0) / waits.length)
+        : null,
+      averageRating: ratings.length
+        ? Number((ratings.reduce((total, rating) => total + rating.stars, 0) / ratings.length).toFixed(1))
+        : null,
+      ratingCount: ratings.length,
+      reportsByCategory: reportCategories.map((category) => ({
+        category,
+        count: context.store.state.supportTickets.filter((ticket) => ticket.category === category).length,
+      })),
+      totalReports: context.store.state.supportTickets.length,
+      generatedAt: new Date().toISOString(),
+    };
+    ok(response, analytics);
+  });
+
   app.patch("/api/admin/support/tickets/:id", async (request, response, next) => {
     const ticket = context.store.state.supportTickets.find((item) => item.id === request.params.id);
     const status = record(request.body)?.status;
@@ -2183,6 +2235,13 @@ function createApp(context: Context): express.Express {
       fail(response, 400, "VALIDATION_ERROR", "tripState must be idle, moving, stopped, or completed.");
       return;
     }
+    const serviceStatus = body.serviceStatus;
+    if (serviceStatus !== undefined
+      && serviceStatus !== "available" && serviceStatus !== "full"
+      && serviceStatus !== "break" && serviceStatus !== "delayed") {
+      fail(response, 400, "VALIDATION_ERROR", "serviceStatus must be available, full, break, or delayed.");
+      return;
+    }
     const speedKph = body.speedKph === undefined ? shift.speedKph : Number(body.speedKph);
     if (!Number.isFinite(speedKph) || speedKph < 0 || speedKph > 160) {
       fail(response, 400, "VALIDATION_ERROR", "speedKph must be between 0 and 160.");
@@ -2205,6 +2264,7 @@ function createApp(context: Context): express.Express {
         shift.endedAt = null;
         shift.routeCompletedAt = null;
         shift.telemetryMode = "LIVE_DRIVER_GPS";
+        shift.serviceStatus = "available";
       }
       if (action === "end") {
         shift.active = false;
@@ -2245,6 +2305,7 @@ function createApp(context: Context): express.Express {
         shift.networkType = "none";
         shift.telemetryMode = "SIMULATED_DEMO";
         shift.tripState = "completed";
+        shift.serviceStatus = "available";
       } else {
         if (coordinate) {
           shift.latitude = coordinate.latitude;
@@ -2254,6 +2315,10 @@ function createApp(context: Context): express.Express {
         if (shift.direction !== direction) shift.routeCompletedAt = null;
         shift.direction = direction as Direction;
         shift.tripState = tripState as TripState;
+        const wasOnBreak = shift.serviceStatus === "break";
+        if (serviceStatus !== undefined) shift.serviceStatus = serviceStatus;
+        if (serviceStatus === "break") shift.tripState = "stopped";
+        if (serviceStatus === "available" && wasOnBreak) shift.tripState = "moving";
         shift.speedKph = speedKph;
         if (gpsBatteryPercent !== undefined) shift.gpsBatteryPercent = gpsBatteryPercent;
         if (seatsOccupied !== undefined) shift.seatsOccupied = seatsOccupied;
@@ -2262,6 +2327,9 @@ function createApp(context: Context): express.Express {
       if (seatsOccupied !== undefined && action !== "end") {
         shift.seatsOccupied = seatsOccupied;
         bus.seatsOccupied = seatsOccupied;
+        if (seatsOccupied < bus.totalSeats && serviceStatus === undefined && shift.serviceStatus === "full") {
+          shift.serviceStatus = "available";
+        }
       }
     }, () => ok(response, { shift, ...(completedTrip ? { completedTrip } : {}) }));
   });
