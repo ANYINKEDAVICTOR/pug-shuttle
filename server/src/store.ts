@@ -32,9 +32,9 @@ const routeId = "route-hostel-main-campus";
 const campusAnchor = { latitude: 6.6763, longitude: -0.7446 };
 const mapSchemaVersion = 8;
 const defaultPreferences: ProfilePreferences = {
-  busArrivalAlerts: true,
-  delayNotifications: true,
-  tripReminders: true,
+  busArrivalAlerts: false,
+  delayNotifications: false,
+  tripReminders: false,
   darkMode: false,
   textSize: "normal",
   reduceMotion: false,

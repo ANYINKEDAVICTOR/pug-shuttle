@@ -387,7 +387,7 @@ try {
 
   await request(service.baseUrl, "/api/profile", json("PATCH", {
     userId: student.user.id,
-    preferences: { delayNotifications: false, notifyMinutes: 10 },
+    preferences: { busArrivalAlerts: true, delayNotifications: false, notifyMinutes: 10 },
   }), student.token);
   await request(service.baseUrl, "/api/profile", json("PATCH", {
     userId: staff.user.id,
