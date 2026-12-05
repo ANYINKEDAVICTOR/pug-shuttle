@@ -1,0 +1,11 @@
+{
+  "name": "pug-shuttle",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently --kill-others --names server,mobile \"npm --prefix server run dev\" \"npm --prefix mobile run start -- --web --port 8081\"",
+    "dev:lan": "concurrently --kill-others --names server,mobile \"npm --prefix server run dev\" \"npm --prefix mobile run start -- --lan\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}

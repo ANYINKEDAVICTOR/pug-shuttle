@@ -1,0 +1,15 @@
+node_modules/
+.expo/
+.expo-shared/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+server/data/transit.json
+server/data/*.db
+server/data/*.db-shm
+server/data/*.db-wal
+*.log
+.DS_Store
+Thumbs.db
