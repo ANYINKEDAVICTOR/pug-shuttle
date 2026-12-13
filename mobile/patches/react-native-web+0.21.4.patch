@@ -1,0 +1,27 @@
+diff --git a/node_modules/react-native-web/dist/modules/createDOMProps/index.js b/node_modules/react-native-web/dist/modules/createDOMProps/index.js
+index c64d292..4b6a63d 100644
+--- a/node_modules/react-native-web/dist/modules/createDOMProps/index.js
++++ b/node_modules/react-native-web/dist/modules/createDOMProps/index.js
+@@ -145,6 +145,8 @@ var createDOMProps = (elementType, props, options) => {
+     tabIndex = _props.tabIndex,
+     testID = _props.testID,
+     domProps = _objectWithoutPropertiesLoose(_props, _excluded);
++  delete domProps.collapsable;
++  delete domProps.collapsableChildren;
+   var disabled = ariaDisabled || accessibilityDisabled;
+   var role = AccessibilityUtil.propsToAriaRole(props);
+ 
+diff --git a/node_modules/react-native-web/src/modules/createDOMProps/index.js b/node_modules/react-native-web/src/modules/createDOMProps/index.js
+index 2826311..d289262 100644
+--- a/node_modules/react-native-web/src/modules/createDOMProps/index.js
++++ b/node_modules/react-native-web/src/modules/createDOMProps/index.js
+@@ -152,6 +152,9 @@ const createDOMProps = (elementType, props, options) => {
+     ...domProps
+   } = props;
+ 
++  delete domProps.collapsable;
++  delete domProps.collapsableChildren;
++
+   const disabled = ariaDisabled || accessibilityDisabled;
+ 
+   const role = AccessibilityUtil.propsToAriaRole(props);
