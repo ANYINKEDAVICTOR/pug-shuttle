@@ -61,8 +61,8 @@ const offlineResult = await offlineDispatcher.send([pushFixture("offline")]);
 assert.equal(offlineResult.failed, 1);
 assert.deepEqual(offlineResult.errors, ["offline"]);
 
-async function startService() {
-  const service = await createTransitServer(database, { pushDispatcher });
+async function startService(databaseFile = database) {
+  const service = await createTransitServer(databaseFile, { pushDispatcher });
   service.server.listen(0, "127.0.0.1");
   await once(service.server, "listening");
   const address = service.server.address();
@@ -91,7 +91,9 @@ async function request(baseUrl, endpoint, options = {}, token) {
     ...options.headers,
   };
   const response = await fetch(`${baseUrl}${endpoint}`, { ...options, headers });
-  const payload = response.status === 204 ? null : await response.json();
+  const payload = response.status === 204 || !response.headers.get("content-type")?.includes("application/json")
+    ? null
+    : await response.json();
   return { response, payload };
 }
 
@@ -112,6 +114,162 @@ function socketMessage(socket, expectedType = "telemetry", timeoutMs = 5_000) {
     socket.on("message", onMessage);
   });
 }
+
+function matchingSocketMessage(socket, predicate, timeoutMs = 5_000) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.off("message", onMessage);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out waiting for the expected live GPS WebSocket message."));
+    }, timeoutMs);
+    const onMessage = (data) => {
+      const message = JSON.parse(data.toString());
+      if (!predicate(message)) return;
+      cleanup();
+      resolve(message);
+    };
+    socket.on("message", onMessage);
+  });
+}
+
+async function verifyTwoDeviceGps() {
+  const twoDeviceDatabase = path.join(os.tmpdir(), `pug-shuttle-two-device-${process.pid}.db`);
+  const twoDeviceService = await startService(twoDeviceDatabase);
+  let studentSocket;
+  try {
+    const driverLogin = await request(twoDeviceService.baseUrl, "/api/auth/login", json("POST", {
+      role: "driver", identifier: "DRV-01", pin: "123456",
+    }));
+    const studentLogin = await request(twoDeviceService.baseUrl, "/api/auth/login", json("POST", {
+      role: "student", identifier: "OK3902/23", pin: "123456",
+    }));
+    assert.equal(driverLogin.response.status, 200);
+    assert.equal(studentLogin.response.status, 200);
+    const driverToken = driverLogin.payload.data.token;
+    const studentToken = studentLogin.payload.data.token;
+
+    studentSocket = new WebSocket(
+      `ws://127.0.0.1:${twoDeviceService.port}/ws?token=${encodeURIComponent(studentToken)}`,
+    );
+    await once(studentSocket, "open");
+    await socketMessage(studentSocket);
+
+    const startedTelemetry = matchingSocketMessage(studentSocket, (message) =>
+      message.type === "telemetry"
+      && message.buses.some((bus) => bus.busId === "PUG 01" && bus.driverShiftActive));
+    const started = await request(twoDeviceService.baseUrl, "/api/driver/shift", json("POST", {
+      action: "start",
+      direction: "hostel_to_campus",
+    }), driverToken);
+    assert.equal(started.response.status, 200);
+    assert.equal((await startedTelemetry).buses.find((bus) => bus.busId === "PUG 01").simulationEnabled, false);
+
+    const positions = [
+      { latitude: 6.6756, longitude: -0.7460 },
+      { latitude: 6.6759, longitude: -0.7455 },
+      { latitude: 6.6761, longitude: -0.7450 },
+      { latitude: 6.6763, longitude: -0.7446 },
+    ];
+    const firstTimestamp = Date.now() - 2_000;
+    let newestTimestamp;
+    for (const [index, position] of positions.entries()) {
+      const timestamp = new Date(firstTimestamp + index * 500).toISOString();
+      const update = matchingSocketMessage(studentSocket, (message) =>
+        message.type === "telemetry"
+        && message.buses.some((bus) =>
+          bus.busId === "PUG 01"
+          && bus.latitude === position.latitude
+          && bus.longitude === position.longitude));
+      const location = await request(twoDeviceService.baseUrl, "/api/driver/location", json("POST", {
+        ...position,
+        speedKph: 12 + index,
+        heading: 90,
+        accuracyMeters: 5,
+        timestamp,
+      }), driverToken);
+      assert.equal(location.response.status, 202);
+      const telemetry = await update;
+      const bus = telemetry.buses.find((item) => item.busId === "PUG 01");
+      assert.equal(bus.latitude, position.latitude);
+      assert.equal(bus.longitude, position.longitude);
+      assert.equal(bus.telemetryMode, "LIVE_DRIVER_GPS");
+      assert.equal(bus.simulationEnabled, false);
+      newestTimestamp = timestamp;
+    }
+
+    const delayedFix = {
+      latitude: 6.6748,
+      longitude: -0.7470,
+      speedKph: 4,
+      heading: 270,
+      accuracyMeters: 15,
+      timestamp: new Date(Date.parse(newestTimestamp) - 30_000).toISOString(),
+    };
+    const delayedUpdate = matchingSocketMessage(studentSocket, (message) =>
+      message.type === "telemetry"
+      && message.buses.some((bus) =>
+        bus.busId === "PUG 01"
+        && bus.latitude === positions.at(-1).latitude
+        && bus.longitude === positions.at(-1).longitude));
+    const delayedResponse = await request(twoDeviceService.baseUrl, "/api/driver/location",
+      json("POST", delayedFix), driverToken);
+    assert.equal(delayedResponse.response.status, 202);
+    const delayedTelemetry = await delayedUpdate;
+    const currentBus = delayedTelemetry.buses.find((item) => item.busId === "PUG 01");
+    assert.equal(currentBus.latitude, positions.at(-1).latitude);
+    assert.equal(currentBus.longitude, positions.at(-1).longitude);
+    const telemetryDatabase = new Database(twoDeviceDatabase, { readonly: true });
+    try {
+      const loggedFix = telemetryDatabase.prepare(
+        "SELECT latitude, longitude FROM telemetry_logs WHERE shuttle_id = ? AND timestamp = ?",
+      ).get("PUG 01", delayedFix.timestamp);
+      assert.deepEqual(loggedFix, { latitude: delayedFix.latitude, longitude: delayedFix.longitude });
+    } finally {
+      telemetryDatabase.close();
+    }
+
+    const endedTelemetry = matchingSocketMessage(studentSocket, (message) =>
+      message.type === "telemetry"
+      && message.tripUpdates?.some((trip) => trip.shuttleId === "PUG 01" && trip.status === "completed")
+      && message.buses.some((bus) =>
+        bus.busId === "PUG 01"
+        && !bus.driverShiftActive
+        && bus.telemetryMode === "NO_FIX"));
+    const ended = await request(twoDeviceService.baseUrl, "/api/driver/shift", json("POST", {
+      action: "end",
+    }), driverToken);
+    assert.equal(ended.response.status, 200);
+    const endMessage = await endedTelemetry;
+    const completedTrip = ended.payload.data.completedTrip;
+    assert.ok(completedTrip);
+    assert.equal(endMessage.tripUpdates.some((trip) => trip.id === completedTrip.id), true);
+    assert.ok(completedTrip.startedAt);
+    assert.ok(completedTrip.endedAt);
+    assert.ok(completedTrip.durationSeconds >= 0);
+    assert.ok(completedTrip.distanceKm > 0);
+    const finalBus = endMessage.buses.find((item) => item.busId === "PUG 01");
+    assert.equal(finalBus.simulationEnabled, false);
+    assert.equal(finalBus.telemetryMode, "NO_FIX");
+    assert.equal(finalBus.locationSharing, false);
+    assert.equal(twoDeviceService.store.state.trips.some((trip) => trip.id === completedTrip.id), true);
+    const tripDatabase = new Database(twoDeviceDatabase, { readonly: true });
+    try {
+      const storedTrip = tripDatabase.prepare("SELECT payload_json FROM trips WHERE id = ?").get(completedTrip.id);
+      assert.deepEqual(JSON.parse(storedTrip.payload_json), completedTrip);
+    } finally {
+      tripDatabase.close();
+    }
+    console.log("Two-device GPS verification passed: separate driver/student JWTs, live WebSocket movement, stale buffered-fix logging without position rollback, and GPS-idle trip completion.");
+  } finally {
+    await stopService(twoDeviceService, studentSocket ? [studentSocket] : []);
+    for (const suffix of ["", "-shm", "-wal"]) await rm(`${twoDeviceDatabase}${suffix}`, { force: true });
+  }
+}
+
+await verifyTwoDeviceGps();
 
 let service = await startService();
 let sockets = [];
@@ -143,6 +301,21 @@ try {
   assert.equal(driver.user.idNumber, "DRV-01");
   assert.equal(admin.user.idNumber, "ADMIN-01");
   assert.equal(staff.user.idNumber, "PUG-1042");
+  const uploadedIdDocument = await request(service.baseUrl, "/api/profile/media", json("POST", {
+    kind: "id_document",
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  }), student.token);
+  assert.equal(uploadedIdDocument.response.status, 201);
+  const idDocumentUrl = uploadedIdDocument.payload.data.url;
+  const idDocumentFile = path.resolve(process.cwd(), "data", "uploads", path.basename(idDocumentUrl));
+  try {
+    assert.equal((await request(service.baseUrl, idDocumentUrl)).response.status, 404);
+    assert.equal((await request(service.baseUrl, idDocumentUrl, {}, staff.token)).response.status, 404);
+    assert.equal((await request(service.baseUrl, idDocumentUrl, {}, student.token)).response.status, 200);
+    assert.equal((await request(service.baseUrl, idDocumentUrl, {}, admin.token)).response.status, 200);
+  } finally {
+    await rm(idDocumentFile, { force: true });
+  }
   assert.equal((await request(service.baseUrl, "/api/auth/login", json("POST", {
     role: "student", identifier: "OK3902/23", pin: "incorrect",
   }))).response.status, 401);
@@ -344,19 +517,36 @@ try {
 
   const routes = (await request(service.baseUrl, "/api/routes", {}, student.token)).payload.data;
   assert.equal(routes[0].name, "Okwahu Campus ↔ Abetifi Town");
+  assert.ok(routes[0].polyline.length >= 8);
+  assert.ok(routes[0].polyline.every((point) =>
+    Number.isFinite(point.latitude) && Number.isFinite(point.longitude)));
   const stops = (await request(service.baseUrl, "/api/stops", {}, student.token)).payload.data;
   assert.deepEqual(stops.map((stop) => stop.name), [
     "University Hostel (Boarding Point 1)",
     "BBA / Shekinah Hostel Junction",
     "APSEC Road Junction",
-    "Abetifi Station Junction",
-    "Ramseyer / NKA Junction",
-    "Kwahu East Assembly Junction",
-    "Admin Block & Great Hall (Main Campus)",
     "Presby Univ / Pepease Rd Junction",
+    "Admin Block & Great Hall (Main Campus)",
+    "Kwahu East Assembly Junction",
+    "Ramseyer / NKA Junction",
+    "Abetifi Station Junction",
   ]);
   assert.ok(stops.every((stop) => Number.isFinite(stop.latitude) && Number.isFinite(stop.longitude)));
   assert.ok(stops.every((stop) => stop.coordinateStatus === "approximate" && stop.landmark));
+  assert.deepEqual(service.store.state.routes[0].polyline, service.store.state.routes[0].stopIds.map((stopId) => {
+    const stop = service.store.state.stops.find((item) => item.id === stopId);
+    return { latitude: stop.latitude, longitude: stop.longitude };
+  }));
+  assert.deepEqual(service.store.state.routes[0].activePathNodeIds, [
+    "university-hostel",
+    "junction-b",
+    "apsec-road-junction",
+    "valley-road",
+    "main-campus",
+    "admin-block",
+    "ramseyer-nka-junction",
+    "abetifi-station-junction",
+  ]);
   const mapAnchor = stops.find((stop) => stop.id === "stop-main-campus");
   assert.equal(mapAnchor.latitude, 6.6763);
   assert.equal(mapAnchor.longitude, -0.7446);
@@ -631,9 +821,10 @@ try {
   const afterEnd = (await request(service.baseUrl, "/api/shuttles", {}, student.token)).payload.data
     .buses.find((bus) => bus.busId === "PUG 01");
   assert.equal(afterEnd.seatsOccupied, occupancyBeforeBoarding);
-  assert.equal(afterEnd.locationSharing, true);
+  assert.equal(afterEnd.locationSharing, false);
   assert.equal(afterEnd.driverLocation, null);
-  assert.notEqual(afterEnd.telemetryMode, "LIVE_DRIVER_GPS");
+  assert.equal(afterEnd.telemetryMode, "NO_FIX");
+  assert.equal(afterEnd.simulationEnabled, false);
 
   pushMessages.length = 0;
   const rerouted = await request(service.baseUrl, "/api/routes/reroute", json("POST", {
@@ -800,7 +991,7 @@ try {
   legacyDb.close();
 
   const migratedStore = await SqliteTransitStore.open(migrationDatabase, vehicleKey, "123456");
-  assert.equal(migratedStore.state.schemaVersion, 8);
+  assert.equal(migratedStore.state.schemaVersion, 10);
   assert.equal(migratedStore.state.stops.length, 8);
   assert.equal(migratedStore.state.stops.find((stop) => stop.id === "stop-junction-b").name, "BBA / Shekinah Hostel Junction");
   assert.equal(migratedStore.state.stops.find((stop) => stop.id === "stop-admin-block").latitude, 6.674);
@@ -810,7 +1001,44 @@ try {
   migratedStore.close();
   for (const suffix of ["", "-shm", "-wal"]) await rm(`${migrationDatabase}${suffix}`, { force: true });
 
-  console.log("Server verification passed: SQLite migration and persistence, authentication, registration, schedule and GTFS-RT feeds, rider boarding and seat counts, personal/campus trip history, ratings, crowding reports, support tickets, expiring private ride shares, GPS and pickup flows, admin operations, Expo push, and WebSocket telemetry.");
+  const jwtDatabase = path.join(os.tmpdir(), `pug-shuttle-jwt-${process.pid}.db`);
+  const jwtSecretFile = path.join(path.dirname(jwtDatabase), ".jwt-secret");
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousJwtSecret = process.env.JWT_SECRET;
+  try {
+    process.env.NODE_ENV = "production";
+    delete process.env.JWT_SECRET;
+    await assert.rejects(createTransitServer(jwtDatabase), /Production requires JWT_SECRET/);
+    process.env.JWT_SECRET = "local-development-jwt-secret-change-before-deploy";
+    await assert.rejects(createTransitServer(jwtDatabase), /configured value is missing or insecure/);
+  } finally {
+    process.env.NODE_ENV = previousNodeEnv;
+    process.env.JWT_SECRET = previousJwtSecret;
+  }
+  const configuredSecret = process.env.JWT_SECRET;
+  delete process.env.JWT_SECRET;
+  let jwtService;
+  try {
+    for (const suffix of ["", "-shm", "-wal"]) await rm(`${jwtDatabase}${suffix}`, { force: true });
+    await rm(jwtSecretFile, { force: true });
+    jwtService = await startService(jwtDatabase);
+    const persistentLogin = await request(jwtService.baseUrl, "/api/auth/login", json("POST", {
+      role: "student", identifier: "OK3902/23", pin: "123456",
+    }));
+    assert.equal(persistentLogin.response.status, 200);
+    const persistentToken = persistentLogin.payload.data.token;
+    await stopService(jwtService);
+    jwtService = await startService(jwtDatabase);
+    assert.equal((await request(jwtService.baseUrl, "/api/stops", {}, persistentToken)).response.status, 200);
+  } finally {
+    if (jwtService?.server.listening) await stopService(jwtService);
+    if (configuredSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = configuredSecret;
+    for (const suffix of ["", "-shm", "-wal"]) await rm(`${jwtDatabase}${suffix}`, { force: true });
+    await rm(jwtSecretFile, { force: true });
+  }
+
+  console.log("Server verification passed: SQLite migration and persistence, stable development JWTs, authentication, registration, schedule and GTFS-RT feeds, rider boarding and seat counts, personal/campus trip history, ratings, crowding reports, support tickets, expiring private ride shares, GPS and pickup flows, admin operations, Expo push, and WebSocket telemetry.");
 } finally {
   await stopService(service, sockets);
   for (const suffix of ["", "-shm", "-wal"]) await rm(`${database}${suffix}`, { force: true });

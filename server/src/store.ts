@@ -30,7 +30,7 @@ import type {
 
 const routeId = "route-hostel-main-campus";
 const campusAnchor = { latitude: 6.6763, longitude: -0.7446 };
-const mapSchemaVersion = 8;
+const mapSchemaVersion = 10;
 const defaultPreferences: ProfilePreferences = {
   busArrivalAlerts: false,
   delayNotifications: false,
@@ -91,11 +91,11 @@ function createCampusMap(): { graph: RoadGraph; stops: Stop[] } {
       makeNode("university-hostel", "University Hostel (Boarding Point 1)", 6.6756, -0.7460, 40, 165),
       makeNode("junction-b", "BBA / Shekinah Hostel Junction", 6.6769, -0.7450, 120, 125),
       makeNode("apsec-road-junction", "APSEC Road Junction", 6.6744459, -0.7371224, 230, 155),
-      makeNode("abetifi-station-junction", "Abetifi Station Junction", 6.6722637, -0.7488924, 20, 250),
-      makeNode("ramseyer-nka-junction", "Ramseyer / NKA Junction", 6.6709, -0.7462, 65, 305),
-      makeNode("admin-block", "Kwahu East Assembly Junction", 6.673492, -0.746927, 105, 235),
-      makeNode("main-campus", "Admin Block & Great Hall (Main Campus)", campusAnchor.latitude, campusAnchor.longitude, 170, 95),
       makeNode("valley-road", "Presby Univ / Pepease Rd Junction", 6.6780, -0.7434, 205, 45),
+      makeNode("main-campus", "Admin Block & Great Hall (Main Campus)", campusAnchor.latitude, campusAnchor.longitude, 170, 95),
+      makeNode("admin-block", "Kwahu East Assembly Junction", 6.673492, -0.746927, 105, 235),
+      makeNode("ramseyer-nka-junction", "Ramseyer / NKA Junction", 6.6709, -0.7462, 65, 305),
+      makeNode("abetifi-station-junction", "Abetifi Station Junction", 6.6722637, -0.7488924, 20, 250),
     ],
     edges: [],
   };
@@ -198,7 +198,7 @@ function seedStore(initialPin: string, telemetryApiKey: string): TransitStore {
     makeUser("driver-03", "driver", "Driver 3", "DRV-03", initialPin, "PUG 03"),
     makeUser("admin-001", "admin", "Transport Admin", "ADMIN-01", initialPin),
   ];
-  const routeNodes = ["university-hostel", "junction-b", "admin-block", "main-campus"];
+  const routeNodes = stops.map((stop) => stop.nodeId);
   const routes: TransitRoute[] = [{
     id: routeId,
     name: "Okwahu Campus ↔ Abetifi Town",
@@ -207,10 +207,7 @@ function seedStore(initialPin: string, telemetryApiKey: string): TransitStore {
     shuttleIds: ["PUG 01", "PUG 02", "PUG 03"],
     originNodeId: "university-hostel",
     destinationNodeId: "main-campus",
-    polyline: routeNodes.flatMap((id) => {
-      const node = graph.nodes.find((item) => item.id === id);
-      return node ? [{ latitude: node.latitude, longitude: node.longitude }] : [];
-    }),
+    polyline: stops.map(({ latitude, longitude }) => ({ latitude, longitude })),
     activePathNodeIds: routeNodes,
   }];
   const serviceHours = { start: "07:00", end: "20:00" };
@@ -271,6 +268,8 @@ function seedStore(initialPin: string, telemetryApiKey: string): TransitStore {
     lastFixAt: null,
     routeCompletedAt: null,
     telemetryMode: "SIMULATED_DEMO",
+    recentPath: [],
+    tripDistanceKm: 0,
   }));
   const institution: Institution = {
     name: "Presbyterian University, Ghana",
@@ -588,7 +587,7 @@ export class SqliteTransitStore {
         name: route.id === routeId ? "Okwahu Campus ↔ Abetifi Town" : route.name,
         stopIds: orderedStops.map((stop) => stop.id),
         activePathNodeIds,
-        polyline: graphPathCoordinates(migratedGraph, activePathNodeIds),
+        polyline: orderedStops.map(({ latitude, longitude }) => ({ latitude, longitude })),
       };
     });
     this.state.schemaVersion = mapSchemaVersion;

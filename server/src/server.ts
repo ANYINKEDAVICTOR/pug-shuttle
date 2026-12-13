@@ -9,10 +9,11 @@ import {
 } from "node:crypto";
 import { createServer, type Server as HttpServer } from "node:http";
 import { readFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { graphPathCoordinates, optimizeRoute, optimizeWithAlternative } from "./astar";
+import { snapRouteWithFallback } from "./routing/roadGeometry";
 import { ExpoPushDispatcher, type PushDispatchResult, type PushMessage, type PushRoute } from "./pushDispatcher";
 import { SqliteTransitStore } from "./store";
 import { estimatedEtaMinutes, haversineMeters, remainingRouteDistanceKm } from "./geo";
@@ -83,10 +84,11 @@ const booleanPreferenceKeys = [
 interface Context {
   store: SqliteTransitStore;
   getTelemetry: () => TelemetryMessage;
-  onStateChange: () => void;
+  onStateChange: (tripUpdates?: Trip[]) => void;
   publishNotification: (notification: Notification) => void;
   dispatchPushMessages: (messages: PushMessage[]) => Promise<PushDispatchResult>;
   jwtSecret: string;
+  uploadDirectory: string;
 }
 
 interface TokenClaims {
@@ -440,7 +442,7 @@ function pointAtProgress(
   };
 }
 
-function createTelemetry(state: TransitStore, elapsedSeconds: number): TelemetryMessage {
+function createTelemetry(state: TransitStore, elapsedSeconds: number, tripUpdates: Trip[] = []): TelemetryMessage {
   const timestamp = new Date().toISOString();
   const routeUpdates: TelemetryMessage["routeUpdates"] = [];
   const buses: BusTelemetry[] = state.buses.map((bus) => {
@@ -454,7 +456,7 @@ function createTelemetry(state: TransitStore, elapsedSeconds: number): Telemetry
       routeUpdates.push({
         routeId: route.id,
         pathNodeIds,
-        polyline: graphPathCoordinates(state.graph, pathNodeIds),
+        polyline: route.polyline,
       });
     }
 
@@ -533,6 +535,7 @@ function createTelemetry(state: TransitStore, elapsedSeconds: number): Telemetry
       latitude: coordinate.latitude,
       longitude: coordinate.longitude,
       driverLocation,
+      driverShiftActive: shift?.active ?? false,
       locationSharing: driverHasFix || Boolean(hardwareLocation) || simulatedEnabled,
       speedKph,
       currentStopId: currentStop?.id ?? (simulatedEnabled ? state.stops.find((stop) => stop.nodeId === pathNodeIds[simulated.segmentIndex])?.id ?? null : null),
@@ -554,6 +557,7 @@ function createTelemetry(state: TransitStore, elapsedSeconds: number): Telemetry
       serviceHours: bus.serviceHours,
       waitingCount,
       telemetryMode,
+      recentPath: shift?.recentPath ?? [],
       accuracyMeters: driverHasFix ? shift!.accuracyMeters : hardwareLocation?.accuracyMeters ?? null,
       heading: driverHasFix ? shift!.heading : hardwareLocation?.heading ?? null,
       simulationEnabled: bus.simulationEnabled,
@@ -563,7 +567,14 @@ function createTelemetry(state: TransitStore, elapsedSeconds: number): Telemetry
       ratingCount: ratingSummary.count,
     };
   });
-  return { type: "telemetry", timestamp, buses, routeUpdates, graph: state.graph };
+  return {
+    type: "telemetry",
+    timestamp,
+    buses,
+    routeUpdates,
+    graph: state.graph,
+    ...(tripUpdates.length ? { tripUpdates } : {}),
+  };
 }
 
 function campusClock(now: Date): { year: number; month: number; day: number; hour: number; minute: number } {
@@ -735,12 +746,13 @@ function createApp(context: Context): express.Express {
     next: NextFunction,
     action: () => void,
     complete: () => void,
+    tripUpdates: () => Trip[] = () => [],
   ): Promise<void> => {
     const snapshot = JSON.stringify(context.store.state);
     action();
     try {
       await context.store.persist();
-      context.onStateChange();
+      context.onStateChange(tripUpdates());
       complete();
     } catch (error) {
       Object.assign(context.store.state, JSON.parse(snapshot) as TransitStore);
@@ -762,8 +774,30 @@ function createApp(context: Context): express.Express {
       fail(response, 404, "UPLOAD_NOT_FOUND", "The requested upload was not found.");
       return;
     }
-    const uploadPath = path.resolve(process.cwd(), "data", "uploads", fileName);
-    if (!uploadPath.startsWith(path.resolve(process.cwd(), "data", "uploads") + path.sep)) {
+    const url = `/api/uploads/${fileName}`;
+    const users = context.store.state.users;
+    const profiles = context.store.state.profiles;
+    const idDocumentOwners = new Set([
+      ...users.filter((user) => user.idDocumentUrl === url).map((user) => user.id),
+      ...profiles.filter((profile) => profile.idDocumentUrl === url).map((profile) => profile.userId),
+    ]);
+    const isAvatar = users.some((user) => user.avatarUrl === url)
+      || profiles.some((profile) => profile.avatarUrl === url);
+    if (idDocumentOwners.size > 0) {
+      const authorization = request.get("authorization") ?? "";
+      const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+      const claims = verifyToken(token, context.jwtSecret);
+      if (!claims || !getUser(context.store.state, claims.sub)
+        || (claims.role !== "admin" && !idDocumentOwners.has(claims.sub))) {
+        fail(response, 404, "UPLOAD_NOT_FOUND", "The requested upload was not found.");
+        return;
+      }
+    } else if (!isAvatar) {
+      fail(response, 404, "UPLOAD_NOT_FOUND", "The requested upload was not found.");
+      return;
+    }
+    const uploadPath = path.resolve(context.uploadDirectory, fileName);
+    if (!uploadPath.startsWith(context.uploadDirectory + path.sep)) {
       fail(response, 404, "UPLOAD_NOT_FOUND", "The requested upload was not found.");
       return;
     }
@@ -1426,8 +1460,12 @@ function createApp(context: Context): express.Express {
     }, () => ok(response, { deleted: true, stopId: stop.id }));
   });
 
-  app.get("/api/routes", (_request, response) => {
-    ok(response, context.store.state.routes);
+  app.get("/api/routes", async (_request, response) => {
+    const routes = await Promise.all(context.store.state.routes.map(async (route) => ({
+      ...route,
+      polyline: await snapRouteWithFallback(route.polyline),
+    })));
+    ok(response, routes);
   });
 
   app.get("/api/route-graph", (_request, response) => {
@@ -2115,7 +2153,7 @@ function createApp(context: Context): express.Express {
     }
     const extension = mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
     const fileName = `${randomUUID()}.${extension}`;
-    const uploadDir = path.resolve(process.cwd(), "data", "uploads");
+    const uploadDir = context.uploadDirectory;
     const uploadPath = path.join(uploadDir, fileName);
     await mkdir(uploadDir, { recursive: true });
     await writeFile(uploadPath, bytes, { mode: 0o600 });
@@ -2218,6 +2256,13 @@ function createApp(context: Context): express.Express {
       fail(response, 400, "VALIDATION_ERROR", "Driver coordinates are invalid.");
       return;
     }
+    const accuracyMeters = body.accuracyMeters === undefined || body.accuracyMeters === null
+      ? null
+      : Number(body.accuracyMeters);
+    if (accuracyMeters !== null && (!Number.isFinite(accuracyMeters) || accuracyMeters < 0 || accuracyMeters > 10_000)) {
+      fail(response, 400, "VALIDATION_ERROR", "accuracyMeters must be between 0 and 10000.");
+      return;
+    }
     const seatsOccupied = body.seatsOccupied === undefined ? undefined : Number(body.seatsOccupied);
     if (seatsOccupied !== undefined && (!Number.isInteger(seatsOccupied) || seatsOccupied < 0 || seatsOccupied > bus.totalSeats)) {
       fail(response, 400, "VALIDATION_ERROR", "seatsOccupied must be within shuttle capacity.");
@@ -2263,16 +2308,31 @@ function createApp(context: Context): express.Express {
         shift.startedAt = now.toISOString();
         shift.endedAt = null;
         shift.routeCompletedAt = null;
-        shift.telemetryMode = "LIVE_DRIVER_GPS";
+        shift.latitude = coordinate?.latitude ?? null;
+        shift.longitude = coordinate?.longitude ?? null;
+        shift.speedKph = 0;
+        shift.gpsBatteryPercent = null;
+        shift.networkType = coordinate ? "4G" : "none";
+        shift.heading = null;
+        shift.accuracyMeters = accuracyMeters;
+        shift.lastFixAt = coordinate ? now.toISOString() : null;
+        shift.recentPath = coordinate ? [coordinate] : [];
+        shift.tripDistanceKm = 0;
+        shift.telemetryMode = coordinate ? "LIVE_DRIVER_GPS" : "NO_FIX";
+        shift.direction = direction as Direction;
+        shift.tripState = tripState as TripState;
         shift.serviceStatus = "available";
+        bus.simulationEnabled = false;
+        bus.hardwareFix = null;
       }
       if (action === "end") {
         shift.active = false;
         shift.endedAt = now.toISOString();
         const completedRiderTrips = completeRiderTrips(context.store.state, bus.id, now);
-        if (shift.startedAt && shift.routeCompletedAt) {
+        if (shift.startedAt) {
           const startedAt = new Date(shift.startedAt);
-          const durationMinutes = Math.max(1, Math.round((now.getTime() - startedAt.getTime()) / 60_000));
+          const durationSeconds = Math.max(0, Math.round((now.getTime() - startedAt.getTime()) / 1000));
+          const durationMinutes = Math.round(durationSeconds / 60);
           const route = context.store.state.routes.find((item) => item.id === bus.routeId);
           const directionName = direction === "hostel_to_campus"
             ? "Hostel → Main Campus"
@@ -2284,13 +2344,16 @@ function createApp(context: Context): express.Express {
             shuttleId: bus.id,
             driverId: user.id,
             direction: direction as Direction,
-            date: now.toISOString().slice(0, 10),
+            date: startedAt.toISOString().slice(0, 10),
             departureTime: startedAt.toISOString().slice(11, 16),
             arrivalTime: now.toISOString().slice(11, 16),
             durationMinutes,
-            distanceKm: routeDistance(context.store.state, route?.activePathNodeIds ?? []),
+            durationSeconds,
+            distanceKm: Number((shift.tripDistanceKm ?? 0).toFixed(3)),
             status: "completed",
             kind: "campus_run",
+            startedAt: startedAt.toISOString(),
+            endedAt: now.toISOString(),
             studentIds: [...new Set(completedRiderTrips.flatMap((trip) => trip.studentIds))],
           };
           context.store.state.trips.unshift(completedTrip);
@@ -2303,10 +2366,12 @@ function createApp(context: Context): express.Express {
         shift.heading = null;
         shift.lastFixAt = null;
         shift.networkType = "none";
-        shift.telemetryMode = "SIMULATED_DEMO";
+        shift.telemetryMode = "NO_FIX";
         shift.tripState = "completed";
         shift.serviceStatus = "available";
-      } else {
+        bus.simulationEnabled = false;
+        bus.hardwareFix = null;
+      } else if (action === "update") {
         if (coordinate) {
           shift.latitude = coordinate.latitude;
           shift.longitude = coordinate.longitude;
@@ -2331,7 +2396,8 @@ function createApp(context: Context): express.Express {
           shift.serviceStatus = "available";
         }
       }
-    }, () => ok(response, { shift, ...(completedTrip ? { completedTrip } : {}) }));
+    }, () => ok(response, { shift, ...(completedTrip ? { completedTrip } : {}) }),
+    () => completedTrip ? [completedTrip] : []);
   });
 
   app.post("/api/driver/location", async (request, response, next) => {
@@ -2364,7 +2430,9 @@ function createApp(context: Context): express.Express {
       || (heading !== null && (!Number.isFinite(heading) || heading < 0 || heading > 360))
       || (accuracyMeters !== null && (!Number.isFinite(accuracyMeters) || accuracyMeters < 0 || accuracyMeters > 10_000))
       || (batteryLevel !== null && (!Number.isFinite(batteryLevel) || batteryLevel < 0 || batteryLevel > 100))
-      || Number.isNaN(fixDate.getTime()) || Math.abs(Date.now() - fixDate.getTime()) > 60_000) {
+      || Number.isNaN(fixDate.getTime())
+      || fixDate.getTime() > Date.now() + 60_000
+      || Date.now() - fixDate.getTime() > 24 * 60 * 60_000) {
       fail(response, 400, "VALIDATION_ERROR", "GPS coordinates, accuracy, heading, battery, speed, or timestamp are invalid.");
       return;
     }
@@ -2374,23 +2442,30 @@ function createApp(context: Context): express.Express {
     };
     const log = { id: `telemetry-${randomUUID()}`, shuttleId: bus.id, mode: "LIVE_DRIVER_GPS" as const, ...fix };
     await persist(next, () => {
-      shift.latitude = latitude;
-      shift.longitude = longitude;
-      shift.speedKph = speedKph;
-      shift.heading = heading;
-      shift.accuracyMeters = accuracyMeters;
-      shift.gpsBatteryPercent = batteryLevel === null ? null : Math.round(batteryLevel);
-      shift.networkType = "4G";
-      shift.lastFixAt = fix.timestamp;
-      shift.telemetryMode = "LIVE_DRIVER_GPS";
-      const route = context.store.state.routes.find((item) => item.id === bus.routeId);
-      const terminalId = shift.direction === "hostel_to_campus"
-        ? route?.destinationNodeId
-        : route?.originNodeId;
-      const terminal = context.store.state.graph.nodes.find((node) => node.id === terminalId);
-      if (terminal && haversineMeters(fix, terminal) <= 45) {
-        shift.routeCompletedAt = fix.timestamp;
-        completeRiderTrips(context.store.state, bus.id, fixDate);
+      if (!shift.lastFixAt || fix.timestamp >= shift.lastFixAt) {
+        if (shift.latitude !== null && shift.longitude !== null) {
+          shift.tripDistanceKm = (shift.tripDistanceKm ?? 0)
+            + haversineMeters({ latitude: shift.latitude, longitude: shift.longitude }, fix) / 1000;
+        }
+        shift.latitude = latitude;
+        shift.longitude = longitude;
+        shift.speedKph = speedKph;
+        shift.heading = heading;
+        shift.accuracyMeters = accuracyMeters;
+        shift.gpsBatteryPercent = batteryLevel === null ? null : Math.round(batteryLevel);
+        shift.networkType = "4G";
+        shift.lastFixAt = fix.timestamp;
+        shift.telemetryMode = "LIVE_DRIVER_GPS";
+        shift.recentPath = [...(shift.recentPath ?? []), { latitude, longitude }].slice(-120);
+        const route = context.store.state.routes.find((item) => item.id === bus.routeId);
+        const terminalId = shift.direction === "hostel_to_campus"
+          ? route?.destinationNodeId
+          : route?.originNodeId;
+        const terminal = context.store.state.graph.nodes.find((node) => node.id === terminalId);
+        if (terminal && haversineMeters(fix, terminal) <= 45) {
+          shift.routeCompletedAt = fix.timestamp;
+          completeRiderTrips(context.store.state, bus.id, fixDate);
+        }
       }
     }, () => {
       context.store.appendTelemetry([log]);
@@ -2544,13 +2619,55 @@ export async function createTransitServer(
   options: { pushDispatcher?: ExpoPushDispatcher } = {},
 ): Promise<{ server: HttpServer; webSocketServer: WebSocketServer; store: SqliteTransitStore }> {
   const isProduction = process.env.NODE_ENV === "production";
-  const jwtSecret = process.env.JWT_SECRET ?? (isProduction ? "" : "local-development-jwt-secret-change-before-deploy");
+  const resolvedDataFile = path.resolve(dataFile);
+  const dataDirectory = path.dirname(resolvedDataFile);
+  const configuredJwtSecret = process.env.JWT_SECRET;
+  const developmentSecret = "local-development-jwt-secret-change-before-deploy";
+  const insecureJwtSecret = (secret: string) => {
+    const normalized = secret.trim().toLowerCase();
+    return normalized.length < 32
+      || normalized === developmentSecret
+      || /^(local[-_ ]?development|change[-_ ]?me|replace[-_ ]?with|example|test|secret|password)/.test(normalized);
+  };
+  let jwtSecret: string;
+  if (configuredJwtSecret !== undefined) {
+    if (insecureJwtSecret(configuredJwtSecret)) {
+      throw new Error(isProduction
+        ? "Production requires a strong JWT_SECRET of at least 32 characters; the configured value is missing or insecure."
+        : "JWT_SECRET must be a secure value of at least 32 characters.");
+    }
+    jwtSecret = configuredJwtSecret;
+  } else if (isProduction) {
+    throw new Error("Production requires JWT_SECRET to be set to a secure value of at least 32 characters.");
+  } else {
+    const secretFile = path.join(dataDirectory, ".jwt-secret");
+    try {
+      jwtSecret = (await readFile(secretFile, "utf8")).trim();
+      if (insecureJwtSecret(jwtSecret)) {
+        throw new Error(`The persisted JWT secret at ${secretFile} is invalid; refusing to replace it.`);
+      }
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+      jwtSecret = randomBytes(48).toString("base64url");
+      await mkdir(dataDirectory, { recursive: true });
+      try {
+        await writeFile(secretFile, `${jwtSecret}\n`, { flag: "wx", mode: 0o600 });
+      } catch (writeError) {
+        if (!(writeError instanceof Error && "code" in writeError && writeError.code === "EEXIST")) {
+          throw writeError;
+        }
+        jwtSecret = (await readFile(secretFile, "utf8")).trim();
+        if (insecureJwtSecret(jwtSecret)) {
+          throw new Error(`The persisted JWT secret at ${secretFile} is invalid; refusing to replace it.`);
+        }
+      }
+    }
+  }
   const telemetryApiKey = process.env.TELEMETRY_API_KEY ?? (isProduction ? "" : "local-development-vehicle-key");
   const initialPin = process.env.INITIAL_ACCOUNT_PIN ?? (isProduction ? "" : "123456");
-  if (jwtSecret.length < 32) throw new Error("JWT_SECRET must be set to at least 32 characters.");
   if (telemetryApiKey.length < 24) throw new Error("TELEMETRY_API_KEY must be set to at least 24 characters.");
   if (initialPin.length < 6) throw new Error("INITIAL_ACCOUNT_PIN must be set to at least 6 characters.");
-  const store = await SqliteTransitStore.open(path.resolve(dataFile), telemetryApiKey, initialPin);
+  const store = await SqliteTransitStore.open(resolvedDataFile, telemetryApiKey, initialPin);
   const pushDispatcher = options.pushDispatcher ?? new ExpoPushDispatcher({
     dryRun: process.env.PUSH_DISPATCH_DRY_RUN === "true",
   });
@@ -2559,9 +2676,9 @@ export async function createTransitServer(
   const socketUsers = new WeakMap<WebSocket, string>();
   const activeJwtSecret = jwtSecret;
   const getTelemetry = () => createTelemetry(store.state, (Date.now() - startedAt) / 1000);
-  const broadcastTelemetry = () => {
+  const broadcastTelemetry = (tripUpdates: Trip[] = []) => {
     if (!webSocketServer) return;
-    const message = JSON.stringify(getTelemetry());
+    const message = JSON.stringify(createTelemetry(store.state, (Date.now() - startedAt) / 1000, tripUpdates));
     for (const socket of webSocketServer.clients) {
       if (socket.readyState === WebSocket.OPEN) socket.send(message);
     }
@@ -2615,6 +2732,7 @@ export async function createTransitServer(
     publishNotification,
     dispatchPushMessages,
     jwtSecret,
+    uploadDirectory: path.join(dataDirectory, "uploads"),
   }));
   webSocketServer = new WebSocketServer({ noServer: true });
 

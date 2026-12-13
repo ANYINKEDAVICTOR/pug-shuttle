@@ -150,6 +150,8 @@ export interface Trip {
   kind?: "rider" | "campus_run";
   pickupId?: string;
   startedAt?: string;
+  endedAt?: string;
+  durationSeconds?: number;
   studentIds: string[];
 }
 
@@ -229,6 +231,8 @@ export interface DriverShift {
   lastFixAt: string | null;
   routeCompletedAt: string | null;
   telemetryMode: TelemetryMode;
+  recentPath?: Coordinate[];
+  tripDistanceKm?: number;
 }
 
 export interface AdminAnalytics {
@@ -328,6 +332,7 @@ export interface BusTelemetry {
   latitude: number;
   longitude: number;
   driverLocation: Coordinate | null;
+  driverShiftActive: boolean;
   locationSharing: boolean;
   speedKph: number;
   currentStopId: string | null;
@@ -349,6 +354,7 @@ export interface BusTelemetry {
   serviceHours: ServiceHours;
   waitingCount: number;
   telemetryMode: TelemetryMode;
+  recentPath: Coordinate[];
   accuracyMeters: number | null;
   heading: number | null;
   simulationEnabled: boolean;
@@ -375,6 +381,7 @@ export interface TelemetryMessage {
   buses: BusTelemetry[];
   routeUpdates: RouteGeometry[];
   graph: RoadGraph;
+  tripUpdates?: Trip[];
 }
 
 export interface NotificationMessage {

@@ -38,3 +38,24 @@
 - Live trip planning, service-alert delivery, payment processing, SMS gateway
   delivery, camera QR scanning, full Twi localization, and runtime-rendered
   screen smoke tests remain documented stubs; see [mobile/AUDIT.md](./mobile/AUDIT.md).
+
+## P0–P3 review follow-up
+
+- Reordered Home around the scheduled next-shuttle state and added independent,
+  persistent Home/Class shortcut slots with a stop picker.
+- Fixed narrow-screen trip-planner chip overflow; stop options now wrap, retain
+  44px targets, expose full accessible names, and use selected-state colors
+  that preserve white-on-green contrast in dark mode.
+- Prevented a shortcut-picker click from bubbling through to the underlying
+  Home/Class action, and added a rendered regression assertion.
+- Added a React Native Web patch to prevent native-only `collapsable` props from
+  producing a warning toast over the bottom navigation.
+- Added a Playwright render suite and 390×844 light/dark captures for Home, Map,
+  Stops, History and Profile.
+- Restricted ID-document reads to the owner or admin and added server
+  verification for anonymous, other-user, owner and admin access.
+- Added current verification and security findings in
+  [VERIFICATION.md](./VERIFICATION.md) and [SECURITY_FINDINGS.md](./SECURITY_FINDINGS.md).
+- Pickup lifecycle, Timetable, directions, onboarding, Help, account deletion,
+  quick missed-bus reporting, full localization and broad runtime/bundle audits
+  remain unimplemented or unverified; see [mobile/AUDIT.md](./mobile/AUDIT.md).

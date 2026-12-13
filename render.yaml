@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: pug-shuttle-api
+    runtime: node
+    rootDir: server
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start:prod
+    healthCheckPath: /api/health
+    disk:
+      name: pug-shuttle-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: SQLITE_DB_PATH
+        value: /var/data/pug-shuttle.db
+      - key: JWT_SECRET
+        generateValue: true
+      - key: TELEMETRY_API_KEY
+        generateValue: true
+      - key: INITIAL_ACCOUNT_PIN
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: PUSH_DISPATCH_DRY_RUN
+        value: false
